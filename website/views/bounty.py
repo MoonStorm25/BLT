@@ -1,7 +1,9 @@
 import json
 import logging
 import os
+import re
 import secrets
+from decimal import Decimal, InvalidOperation
 
 import requests
 from django.http import JsonResponse
@@ -81,6 +83,19 @@ def bounty_payout(request):
                 status=200,
             )
 
+        is_valid, validation_error = validate_bounty_payout_request(
+            owner_name=owner_name,
+            repo_name=repo_name,
+            issue_number=issue_number,
+            pr_number=pr_number,
+            contributor_username=contributor_username,
+            bounty_amount=bounty_amount,
+            github_issue=github_issue,
+        )
+        if not is_valid:
+            logger.warning("Rejected bounty payout request: %s", validation_error)
+            return JsonResponse({"status": "error", "message": validation_error}, status=400)
+
         # Process payment via GitHub Sponsors API
         transaction_id = process_github_sponsors_payment(
             username=contributor_username,
@@ -132,6 +147,109 @@ def bounty_payout(request):
     except Exception as e:
         logger.exception("Unexpected error in bounty_payout")
         return JsonResponse({"status": "error", "message": "An unexpected error occurred"}, status=500)
+
+
+def validate_bounty_payout_request(
+    owner_name, repo_name, issue_number, pr_number, contributor_username, bounty_amount, github_issue
+):
+    """
+    Verify payout details against GitHub before money is sent.
+
+    The webhook token authenticates the caller, but the payout amount, recipient,
+    PR number, and linked issue should still be treated as untrusted input.
+    """
+    if bounty_amount <= 0:
+        return False, "Invalid bounty amount"
+
+    github_token = os.environ.get("GITHUB_TOKEN")
+    if github_token:
+        return validate_bounty_payout_with_github(
+            owner_name=owner_name,
+            repo_name=repo_name,
+            issue_number=issue_number,
+            pr_number=pr_number,
+            contributor_username=contributor_username,
+            bounty_amount=bounty_amount,
+            github_token=github_token,
+        )
+
+    if github_issue.p2p_amount_usd is not None:
+        expected_cents = int(github_issue.p2p_amount_usd * Decimal("100"))
+        if expected_cents != bounty_amount:
+            return False, "Bounty amount does not match stored issue bounty"
+    elif not github_issue.has_dollar_tag:
+        return False, "Issue is not marked as a bounty"
+
+    return True, None
+
+
+def validate_bounty_payout_with_github(
+    owner_name, repo_name, issue_number, pr_number, contributor_username, bounty_amount, github_token
+):
+    headers = {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/vnd.github.v3+json",
+    }
+
+    try:
+        pr_url = f"https://api.github.com/repos/{owner_name}/{repo_name}/pulls/{pr_number}"
+        pr_response = requests.get(pr_url, headers=headers, timeout=10)
+        pr_response.raise_for_status()
+        pr_data = pr_response.json()
+
+        if not pr_data.get("merged"):
+            return False, "Pull request is not merged"
+
+        if pr_data.get("user", {}).get("login") != contributor_username:
+            return False, "Contributor does not match pull request author"
+
+        if not pr_body_closes_issue(pr_data.get("body") or "", issue_number):
+            return False, "Pull request does not close the bounty issue"
+
+        issue_url = f"https://api.github.com/repos/{owner_name}/{repo_name}/issues/{issue_number}"
+        issue_response = requests.get(issue_url, headers=headers, timeout=10)
+        issue_response.raise_for_status()
+        issue_data = issue_response.json()
+
+        expected_amount = extract_bounty_amount_from_labels(issue_data.get("labels", []))
+        if expected_amount is None:
+            return False, "Issue does not have a bounty label"
+
+        if int(expected_amount * Decimal("100")) != bounty_amount:
+            return False, "Bounty amount does not match GitHub issue labels"
+
+    except requests.RequestException as e:
+        logger.error("Failed to validate bounty payout with GitHub: %s", e)
+        return False, "Unable to validate payout with GitHub"
+
+    return True, None
+
+
+def pr_body_closes_issue(pr_body, issue_number):
+    closing_pattern = re.compile(
+        rf"\b(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s+#\s*{issue_number}\b",
+        re.IGNORECASE,
+    )
+    return bool(closing_pattern.search(pr_body))
+
+
+def extract_bounty_amount_from_labels(labels):
+    total = Decimal("0.00")
+    found_any = False
+    dollar_pattern = re.compile(r"\$\s*([\d,]+(?:\.\d{1,2})?)")
+
+    for label in labels:
+        label_name = label.get("name", "") if isinstance(label, dict) else str(label)
+        match = dollar_pattern.search(label_name)
+        if not match:
+            continue
+        try:
+            total += Decimal(match.group(1).replace(",", ""))
+            found_any = True
+        except InvalidOperation:
+            continue
+
+    return total if found_any else None
 
 
 def add_github_comment_and_labels(

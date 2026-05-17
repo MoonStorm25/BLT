@@ -41,9 +41,11 @@ class BountyPayoutTestCase(TestCase):
 
     @override_settings(BLT_API_TOKEN="test_token_12345")
     @patch.dict(os.environ, {"BLT_API_TOKEN": "test_token_12345", "GITHUB_TOKEN": "test_github_token"})
+    @patch("website.views.bounty.validate_bounty_payout_request")
     @patch("website.views.bounty.process_github_sponsors_payment")
-    def test_bounty_payout_success(self, mock_payment):
+    def test_bounty_payout_success(self, mock_payment, mock_validate):
         """Test successful bounty payout with mocked GitHub Sponsors API."""
+        mock_validate.return_value = (True, None)
         # Mock successful payment
         mock_payment.return_value = "SPONSORSHIP_ID_12345"
 
@@ -80,6 +82,7 @@ class BountyPayoutTestCase(TestCase):
         call_args = mock_payment.call_args
         self.assertEqual(call_args[1]["username"], "testuser")
         self.assertEqual(call_args[1]["amount"], 5000)
+        mock_validate.assert_called_once()
 
     @override_settings(BLT_API_TOKEN="test_token_12345")
     @patch.dict(os.environ, {"BLT_API_TOKEN": "test_token_12345"})
@@ -208,9 +211,11 @@ class BountyPayoutTestCase(TestCase):
 
     @override_settings(BLT_API_TOKEN="test_token_12345")
     @patch.dict(os.environ, {"BLT_API_TOKEN": "test_token_12345", "GITHUB_TOKEN": "test_github_token"})
+    @patch("website.views.bounty.validate_bounty_payout_request")
     @patch("website.views.bounty.process_github_sponsors_payment")
-    def test_bounty_payout_payment_failure(self, mock_payment):
+    def test_bounty_payout_payment_failure(self, mock_payment, mock_validate):
         """Test that payment processing failure is handled correctly."""
+        mock_validate.return_value = (True, None)
         # Mock failed payment (returns None)
         mock_payment.return_value = None
 
@@ -238,3 +243,71 @@ class BountyPayoutTestCase(TestCase):
         # Verify database was NOT updated
         self.issue.refresh_from_db()
         self.assertIsNone(self.issue.sponsors_tx_id)
+
+    @override_settings(BLT_API_TOKEN="test_token_12345")
+    @patch.dict(os.environ, {"BLT_API_TOKEN": "test_token_12345"}, clear=True)
+    @patch("website.views.bounty.process_github_sponsors_payment")
+    def test_bounty_payout_rejects_stored_amount_mismatch(self, mock_payment):
+        """Test that payout amount must match stored bounty metadata."""
+        self.issue.p2p_amount_usd = "5.00"
+        self.issue.save()
+
+        payload = {
+            "issue_number": 123,
+            "repo": "TestRepo",
+            "owner": "TestOrg",
+            "contributor_username": "testuser",
+            "pr_number": 456,
+            "bounty_amount": 5000_00,
+        }
+
+        response = self.client.post(
+            "/bounty_payout/",
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_X_BLT_API_TOKEN=self.api_token,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("does not match", response.json()["message"])
+        mock_payment.assert_not_called()
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN": "test_github_token"})
+    @patch("website.views.bounty.requests.get")
+    def test_github_validation_checks_pr_and_issue(self, mock_get):
+        """Test GitHub validation verifies merged PR author, linked issue, and label amount."""
+        from website.views.bounty import validate_bounty_payout_request
+
+        class MockResponse:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self.payload
+
+        mock_get.side_effect = [
+            MockResponse(
+                {
+                    "merged": True,
+                    "user": {"login": "testuser"},
+                    "body": "Fixes #123",
+                }
+            ),
+            MockResponse({"labels": [{"name": "$50"}, {"name": "help wanted"}]}),
+        ]
+
+        valid, error = validate_bounty_payout_request(
+            owner_name="TestOrg",
+            repo_name="TestRepo",
+            issue_number=123,
+            pr_number=456,
+            contributor_username="testuser",
+            bounty_amount=5000,
+            github_issue=self.issue,
+        )
+
+        self.assertTrue(valid)
+        self.assertIsNone(error)
